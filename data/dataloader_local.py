@@ -130,28 +130,89 @@ class TinyEditPathDataset(TinyEditHFDataset):
     def __len__(self) -> int:
         return len(self.df)
 
+    
     def __getitem__(self, idx: int) -> Dict[str, Any]:
         row = self.df.iloc[int(idx)]
-        image = Image.open(row["_img"]).convert("RGB")
-        mask = Image.open(row["_mask"]).convert("L") if row["_mask"] else None
-        if mask is None and self.image_size <= 0:
-            # native resolution: a missing mask (real image) is an all-zero mask of the image size
-            mask = Image.new("L", image.size, 0)
+
+        with Image.open(row["_img"]) as im:
+            image = im.convert("RGB")
+
+        mask = None
+
+        if row["_mask"] is not None and pd.notna(row["_mask"]):
+            with Image.open(row["_mask"]) as m:
+                mask = m.convert("L")
 
         def s(col):
             v = row.get(col, "")
             return "" if pd.isna(v) else str(v)
 
+        label = int(row["label"])
+        valid_mask = bool(row["_valid"])
+        is_v4 = "include_in_v4" in row.index
+
+        # V4 image-mask alignment check
+        if is_v4 and mask is not None:
+            if image.size != mask.size:
+                raise ValueError(
+                    f"Image-mask size mismatch: {row['_id']}, "
+                    f"image={image.size}, mask={mask.size}"
+                )
+
+        image_tensor = self._image_tensor(image)
+
+        if mask is None:
+            # image_size <= 0 (native resolution): all-zero mask of the image size
+            h, w = image_tensor.shape[-2:]
+            mask_tensor = torch.zeros((1, h, w), dtype=torch.float32)
+        else:
+            mask_tensor = self._mask_tensor(mask)
+
+        input_mask_ratio = float(mask_tensor.float().mean())
+
+        # V4 mask integrity check after preprocessing
+        if is_v4 and valid_mask:
+            if label == 1 and input_mask_ratio <= 0:
+                raise ValueError(
+                    f"Fake mask is empty: {row['_id']}"
+                )
+
+            if label == 0 and input_mask_ratio > 0:
+                raise ValueError(
+                    f"Real mask is not empty: {row['_id']}"
+                )
+
         return {
-            "pixel_values": self._image_tensor(image),
-            "mask": self._mask_tensor(mask),
-            "label": torch.tensor(int(row["label"]), dtype=torch.long),
-            "valid_mask": torch.tensor(bool(row["_valid"]), dtype=torch.bool),
+            "pixel_values": image_tensor,
+            "mask": mask_tensor,
+
+            "label": torch.tensor(
+                label, dtype=torch.long
+            ),
+
+            "valid_mask": torch.tensor(
+                valid_mask, dtype=torch.bool
+            ),
+
             "id": str(row["_id"]),
             "dataset": s("dataset"),
             "method": s("method"),
+            "generator": s("generator"),
             "edit_size_bin": s("edit_size_bin"),
-            "actual_mask_ratio": torch.tensor(float(row["_ratio"]), dtype=torch.float32),
+
+            "actual_mask_ratio": torch.tensor(
+                float(row["_ratio"]),
+                dtype=torch.float32
+            ),
+
+            "input_mask_ratio": torch.tensor(
+                input_mask_ratio,
+                dtype=torch.float32
+            ),
+
+            "global_group_id": s("global_group_id"),
+            "is_unseen_generator": s("is_unseen_generator"),
+            "input_mode": s("input_mode"),
         }
 
 
@@ -162,66 +223,225 @@ def _first_col(df, names):
     return None
 
 
-def _path_datasets(root: Path, df: pd.DataFrame, meta_path: Path, image_size: int,
-                   input_mode: Optional[str]):
-    img_col = _first_col(df, ["processed_image_path", "image_path"])
-    mask_col = _first_col(df, ["processed_mask_path", "mask_path"])
-    id_col = _first_col(df, ["id", "input_id", "sample_id"])
-    for col, name in ((id_col, "id/input_id"), ("label", "label"), ("split", "split")):
-        if col is None or col not in df.columns:
-            raise KeyError(f"{meta_path} has no '{name}' column: {list(df.columns)}")
 
-    if "input_mode" in df.columns:
-        counts = df["input_mode"].value_counts().to_dict()
-        print(f"[local data] input_mode counts: {counts}")
-        if input_mode:
-            df = df[df["input_mode"].astype(str) == input_mode]
-            print(f"[local data] using input_mode={input_mode}: {len(df)} rows")
-        else:
-            per_split = df.groupby(df["split"].astype(str))["input_mode"].unique()
-            for sp, modes in per_split.items():
-                print(f"[local data]   {sp}: input_mode={list(modes)}")
-            if any(len(m) > 1 for m in per_split):
-                print("[local data] WARNING: a split mixes several input_mode values; "
-                      "pick one with --input-mode if they are alternative views of the same image.")
+def _path_datasets(root: Path, df: pd.DataFrame, meta_path: Path,
+                   image_size: int, input_mode: Optional[str]):
+
+    df = df.copy()
+    is_v4 = "include_in_v4" in df.columns
 
     repo = Path(__file__).resolve().parent.parent
     bases = [meta_path.parent, root, root.parent, repo, Path.cwd()]
-    df = df.copy()
-    df["_id"] = df[id_col].astype(str)
-    df["_img"] = [_resolve_path(v, bases) for v in df[img_col]]
-    df["_mask"] = ([_resolve_path(v, bases) for v in df[mask_col]]
-                   if mask_col else [None] * len(df))
 
-    n_missing = int(df["_img"].isna().sum())
-    if n_missing:
-        ex = df.loc[df["_img"].isna(), img_col].head(3).tolist()
-        raise FileNotFoundError(
-            f"{n_missing}/{len(df)} images not found (column {img_col}). "
-            f"Examples: {ex}. Searched under: {[str(b) for b in bases]}"
+    # =========================================================
+    # V4 metadata
+    # =========================================================
+    if is_v4:
+        if input_mode is not None:
+            raise ValueError("Do not use --input-mode with V4")
+
+        df = df[
+            df["include_in_v4"].apply(to_bool)
+            & df["classification_valid"].apply(to_bool)
+        ].copy()
+
+        df["label"] = (
+            df["label"]
+            .astype(str)
+            .str.strip()
+            .str.lower()
+            .map({"real": 0, "fake": 1, "0": 0, "1": 1})
         )
 
-    ratio_col = _first_col(df, ["actual_mask_ratio", "mask_ratio"])
-    df["_ratio"] = (pd.to_numeric(df[ratio_col], errors="coerce").fillna(0.0)
-                    if ratio_col else 0.0)
-    has_mask = df["_mask"].notna()
-    if "valid_mask" in df.columns:
-        df["_valid"] = df["valid_mask"].apply(to_bool) & has_mask
-    else:
-        # Real: GT is all-zero even without a file. Edited: needs a non-empty mask file.
-        df["_valid"] = (df["label"].astype(int) == 0) | (has_mask & (df["_ratio"] > 0))
-    df["_mask"] = df["_mask"].where(has_mask, None)
+        if df["label"].isna().any():
+            raise ValueError("Unknown label in V4 metadata")
 
-    print(f"[local data] root={root}  metadata={meta_path}  (path columns: {img_col}, {mask_col})")
+        df["label"] = df["label"].astype(int)
+        df["_id"] = df["sample_id"].astype(str)
+
+        if df["_id"].duplicated().any():
+            raise ValueError("Duplicate sample IDs in V4")
+
+        is_tgif2 = (
+            df["dataset"].astype(str).str.lower() == "tgif2"
+        )
+
+        # V3: processed image and mask
+        # TGIF2: original image and mask
+        df["_image_path"] = df["processed_image_path"].where(
+            ~is_tgif2, df["image_path"]
+        )
+
+        df["_mask_path"] = df["processed_mask_path"].where(
+            ~is_tgif2, df["mask_path"]
+        )
+
+        def resolve_v4_path(value):
+            if pd.isna(value) or not str(value).strip():
+                return None
+
+            p = Path(str(value).replace("\\", "/"))
+
+            if p.is_absolute():
+                if p.is_file():
+                    return p
+                raise FileNotFoundError(str(p))
+
+            for base in [repo, meta_path.parent, root, Path.cwd()]:
+                candidate = base / p
+                if candidate.is_file():
+                    return candidate.resolve()
+
+            raise FileNotFoundError(str(value))
+
+        df["_img"] = [
+            resolve_v4_path(v) for v in df["_image_path"]
+        ]
+
+        df["_mask"] = [
+            resolve_v4_path(v) for v in df["_mask_path"]
+        ]
+
+        if df["_img"].isna().any():
+            raise ValueError("Missing V4 image paths")
+
+        df["_ratio"] = pd.to_numeric(
+            df["actual_mask_ratio"], errors="raise"
+        )
+
+        if df["_ratio"].isna().any():
+            raise ValueError("Missing V4 mask ratios")
+
+        is_real = df["label"] == 0
+        has_mask = df["_mask"].notna()
+
+        df["_valid"] = df["localization_valid"].apply(to_bool)
+
+        invalid_fake = (
+            ~is_real
+            & df["_valid"]
+            & (~has_mask | (df["_ratio"] <= 0))
+        )
+
+        if invalid_fake.any():
+            raise ValueError(
+                "Invalid Fake masks: "
+                + str(df.loc[invalid_fake, "_id"].head().tolist())
+            )
+
+        df["_mask"] = df["_mask"].where(has_mask, None)
+
+        # train.py (data/collate.py) reads group ids from a "group_id" column for pair batches.
+        # Samples without a global_group_id get their own group (never pooled together).
+        if "global_group_id" in df.columns and "group_id" not in df.columns:
+            gid = df["global_group_id"].astype("string").str.strip()
+            df["group_id"] = gid.where(gid.notna() & (gid != ""), "solo_" + df["_id"])
+
+        print(f"[V4] total samples: {len(df)}")
+        print(pd.crosstab(df["split"], df["label"]))
+        print("[V4] image and mask paths verified")
+
+    # =========================================================
+    # Existing V3 / legacy metadata
+    # =========================================================
+    else:
+        img_col = _first_col(
+            df, ["processed_image_path", "image_path"]
+        )
+        mask_col = _first_col(
+            df, ["processed_mask_path", "mask_path"]
+        )
+        id_col = _first_col(
+            df, ["id", "input_id", "sample_id"]
+        )
+
+        for col in [img_col, id_col, "label", "split"]:
+            if col is None or col not in df.columns:
+                raise KeyError(f"Missing metadata column: {col}")
+
+        if "input_mode" in df.columns:
+            counts = df["input_mode"].value_counts().to_dict()
+            print(f"[local data] input_mode counts: {counts}")
+
+            if input_mode:
+                df = df[
+                    df["input_mode"].astype(str) == input_mode
+                ].copy()
+
+            else:
+                per_split = df.groupby(df["split"].astype(str))["input_mode"].unique()
+                for sp, modes in per_split.items():
+                    print(f"[local data]   {sp}: input_mode={list(modes)}")
+                if any(len(m) > 1 for m in per_split):
+                    print("[local data] WARNING: a split mixes several input_mode values; "
+                          "pick one with --input-mode if they are alternative views of the same image.")
+
+        df["_id"] = df[id_col].astype(str)
+        df["_img"] = [
+            _resolve_path(v, bases) for v in df[img_col]
+        ]
+
+        df["_mask"] = (
+            [_resolve_path(v, bases) for v in df[mask_col]]
+            if mask_col else [None] * len(df)
+        )
+
+        if df["_img"].isna().any():
+            raise FileNotFoundError("Some images were not found")
+
+        ratio_col = _first_col(
+            df, ["actual_mask_ratio", "mask_ratio"]
+        )
+
+        df["_ratio"] = (
+            pd.to_numeric(
+                df[ratio_col], errors="coerce"
+            ).fillna(0.0)
+            if ratio_col else 0.0
+        )
+
+        has_mask = df["_mask"].notna()
+
+        if "valid_mask" in df.columns:
+            df["_valid"] = (
+                df["valid_mask"].apply(to_bool) & has_mask
+            )
+        else:
+            df["_valid"] = (
+                (df["label"].astype(int) == 0)
+                | (has_mask & (df["_ratio"] > 0))
+            )
+
+        df["_mask"] = df["_mask"].where(has_mask, None)
+
+    # =========================================================
+    # Use existing train / validation / test split
+    # =========================================================
     df["_split"] = df["split"].map(_normalize_split_name)
+
+    if not df["_split"].isin(
+        ["train", "validation", "test"]
+    ).all():
+        raise ValueError("Unknown split in metadata")
+
     out = {}
+
     for split in ("train", "validation", "test"):
         part = df[df["_split"] == split]
+
         if len(part) == 0:
-            raise RuntimeError(f"No rows for split '{split}'. split values: {df['split'].unique().tolist()}")
-        out[split] = TinyEditPathDataset(part, image_size, False)
-        out[split + "_seg"] = TinyEditPathDataset(part, image_size, True)
+            raise RuntimeError(f"No rows for split '{split}'")
+
+        out[split] = TinyEditPathDataset(
+            part, image_size, False
+        )
+
+        out[split + "_seg"] = TinyEditPathDataset(
+            part, image_size, True
+        )
+
     return out
+
 
 
 class TinyEditFolderDataset(TinyEditHFDataset):
