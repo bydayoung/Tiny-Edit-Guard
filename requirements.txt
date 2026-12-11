@@ -11,9 +11,15 @@ datasets                       # data/dataloader_hf.py (HF에서 데이터 로�
 # 데이터 / 평가
 numpy
 pandas
-pillow
-scikit-learn                   # evals/metrics.py
-matplotlib                     # evals/plot_curves.py
+Pillow
+scikit-learn
+tqdm
+requests
+huggingface_hub
+datasets
+pyarrow
+torch
+torchvision
 
 # 웹 데모 (app.py)
 flask

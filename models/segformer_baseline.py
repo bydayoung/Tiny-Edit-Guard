@@ -35,7 +35,7 @@ class SegFormerBaseline(nn.Module):
         """
         super().__init__()
         self.model = model if model is not None else SegformerForSemanticSegmentation.from_pretrained(
-            model_name, num_labels=1, ignore_mismatched_sizes=True
+            model_name, num_labels=1, ignore_mismatched_sizes=True, revision='refs/pr/5', use_safetensors=True
         )
         self.topk_ratio = topk_ratio
 
