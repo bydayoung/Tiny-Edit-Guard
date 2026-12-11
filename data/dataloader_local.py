@@ -174,9 +174,13 @@ def _path_datasets(root: Path, df: pd.DataFrame, meta_path: Path, image_size: in
         if input_mode:
             df = df[df["input_mode"].astype(str) == input_mode]
             print(f"[local data] using input_mode={input_mode}: {len(df)} rows")
-        elif len(counts) > 1:
-            print("[local data] WARNING: several input_mode values mixed; "
-                  "pick one with --input-mode if they are alternative views of the same image.")
+        else:
+            per_split = df.groupby(df["split"].astype(str))["input_mode"].unique()
+            for sp, modes in per_split.items():
+                print(f"[local data]   {sp}: input_mode={list(modes)}")
+            if any(len(m) > 1 for m in per_split):
+                print("[local data] WARNING: a split mixes several input_mode values; "
+                      "pick one with --input-mode if they are alternative views of the same image.")
 
     repo = Path(__file__).resolve().parent.parent
     bases = [meta_path.parent, root, root.parent, repo, Path.cwd()]
