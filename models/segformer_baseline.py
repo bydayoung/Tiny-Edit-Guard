@@ -36,9 +36,14 @@ class SegFormerBaseline(nn.Module):
             model: an already-built SegformerForSemanticSegmentation (tests / offline use).
         """
         super().__init__()
-        self.model = model if model is not None else SegformerForSemanticSegmentation.from_pretrained(
-            model_name, num_labels=1, ignore_mismatched_sizes=True
-        )
+        if model is None:
+            # nvidia/mit-b0 main ships only pytorch_model.bin, which recent transformers refuse to
+            # torch.load on torch<2.6; refs/pr/5 has a safetensors copy of the same weights.
+            extra = dict(revision="refs/pr/5", use_safetensors=True) if model_name == DEFAULT_MODEL else {}
+            model = SegformerForSemanticSegmentation.from_pretrained(
+                model_name, num_labels=1, ignore_mismatched_sizes=True, **extra
+            )
+        self.model = model
         self.topk_ratio = topk_ratio
 
     def forward(self, pixel_values: torch.Tensor,

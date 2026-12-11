@@ -90,6 +90,15 @@ def load_module(path: Path):
 
 def get_datasets(args):
     """-> (train_dataset, val_dataset, test_dataset)"""
+    if args.data_root:
+        # Local folder + metadata CSV (v3/v4 style), see data/dataloader_local.py.
+        from data.dataloader_local import build_local_dataloaders
+
+        d = build_local_dataloaders(data_root=args.data_root, metadata=args.metadata,
+                                    batch_size=args.batch_size, image_size=args.image_size,
+                                    num_workers=args.num_workers, input_mode=args.input_mode)
+        return d["train_dataset"], d["val_dataset"], d["test_dataset"]
+
     if args.data_source == "hf":
         from data.dataloader_hf import build_dataloaders
 
@@ -175,10 +184,17 @@ def parse_args(argv=None, data_source_default: str = "local"):
     p.add_argument("--data-source", choices=["local", "hf"], default=data_source_default)
     p.add_argument("--data-module", default=str(DEFAULT_DATA_MODULE),
                    help="[local] loader module defining train_dataset / val_dataset / test_dataset")
+    p.add_argument("--data-root", default=None,
+                   help="local data folder + metadata CSV (data/dataloader_local.py); "
+                        "overrides --data-source / --data-module")
+    p.add_argument("--metadata", default=None,
+                   help="[--data-root] metadata CSV (default: the only *.csv in --data-root)")
+    p.add_argument("--input-mode", default=None,
+                   help="[--data-root] keep only rows with this input_mode value")
     p.add_argument("--dataset-id", default=os.environ.get("TINYEDIT_HF_DATASET", "pdyoung/TinyEdit-Guard-Dataset"))
     p.add_argument("--hf-token", default=None)
     p.add_argument("--image-size", type=int, default=0,
-                   help="[hf] resize size in dataloader_hf.py; 0 = keep stored resolution (V3)")
+                   help="[hf / --data-root] resize size; 0 = keep stored resolution (V3)")
     p.add_argument("--batch-size", type=int, default=8)
     p.add_argument("--eval-batch-size", type=int, default=1,
                    help="1 = every val/test image at its own resolution (no shared padding)")
@@ -284,7 +300,11 @@ def main(argv=None, data_source_default: str = "local"):
     print("=" * 72)
     print("Tiny-Edit-Guard training")
     print(f"model       : {args.model}")
-    print(f"data        : {args.data_source} ({args.data_module if args.data_source == 'local' else args.dataset_id})")
+    if args.data_root:
+        data_desc = f"local folder ({args.data_root}, metadata={args.metadata or 'auto'})"
+    else:
+        data_desc = f"{args.data_source} ({args.data_module if args.data_source == 'local' else args.dataset_id})"
+    print(f"data        : {data_desc}  image_size={args.image_size or 'native'}")
     print(f"seed        : {args.seed}")
     print(f"train batch : {len(train_loader)}  (pair batches={args.pair_batches}, augment={args.augment})")
     print(f"val batch   : {len(val_loader_lim)}")

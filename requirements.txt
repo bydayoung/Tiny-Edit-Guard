@@ -14,6 +14,9 @@ pandas
 pillow
 scikit-learn                   # evals/metrics.py
 matplotlib                     # evals/plot_curves.py
+pyarrow                        # datasets / parquet
+tqdm
+requests
 
 # 웹 데모 (app.py)
 flask
