@@ -134,6 +134,9 @@ class TinyEditPathDataset(TinyEditHFDataset):
         row = self.df.iloc[int(idx)]
         image = Image.open(row["_img"]).convert("RGB")
         mask = Image.open(row["_mask"]).convert("L") if row["_mask"] else None
+        if mask is None and self.image_size <= 0:
+            # native resolution: a missing mask (real image) is an all-zero mask of the image size
+            mask = Image.new("L", image.size, 0)
 
         def s(col):
             v = row.get(col, "")
@@ -247,11 +250,14 @@ class TinyEditFolderDataset(TinyEditHFDataset):
 
         mask_path = _find_file(self.split_dir / "masks", stem)
         mask = Image.open(mask_path).convert("L") if mask_path else None
+        has_mask = mask is not None
+        if mask is None and self.image_size <= 0:
+            mask = Image.new("L", image.size, 0)
 
         if "valid_mask" in self.df.columns:
-            is_valid = to_bool(row["valid_mask"]) and mask is not None
+            is_valid = to_bool(row["valid_mask"]) and has_mask
         else:
-            is_valid = mask is not None
+            is_valid = has_mask
 
         try:
             ratio = float(row.get("actual_mask_ratio", 0.0))
